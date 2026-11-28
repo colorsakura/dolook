@@ -32,11 +32,14 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -47,6 +50,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,8 +72,8 @@ import com.example.dolook.pose.PoseLandmarkerHelper
 import com.example.dolook.pose.PosePoint
 import com.example.dolook.pose.exercise.EmptyExerciseState
 import com.example.dolook.pose.exercise.ExerciseDetector
+import com.example.dolook.pose.exercise.ExerciseKind
 import com.example.dolook.pose.exercise.ExerciseState
-import com.example.dolook.pose.exercise.JumpingJackDetector
 import com.example.dolook.ui.components.pressScale
 import com.example.dolook.ui.theme.CameraScrim
 import com.example.dolook.ui.theme.CameraScrimSoft
@@ -144,9 +149,18 @@ private fun PoseCameraContent(onExit: () -> Unit) {
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var lensFacing by remember { mutableStateOf(CameraSelector.LENS_FACING_BACK) }
 
-    // 以通用接口持有检测器，后续接入新动作时 UI 层无需改动。
-    val detector: ExerciseDetector = remember { JumpingJackDetector() }
+    // 以通用接口持有检测器，后续接入新动作时只需扩展 ExerciseKind。
+    // 用名称做 rememberSaveable，切换动作后即使进程重建也能恢复选择。
+    var exerciseName by rememberSaveable { mutableStateOf(ExerciseKind.DEFAULT.name) }
+    val exerciseKind = ExerciseKind.fromName(exerciseName)
+    val detector: ExerciseDetector = remember(exerciseKind) { exerciseKind.createDetector() }
+    val currentDetector by rememberUpdatedState(detector)
     var exerciseState by remember { mutableStateOf<ExerciseState>(EmptyExerciseState) }
+
+    // 切换动作时清空当前计数与提示，新检测器本身从零开始。
+    LaunchedEffect(exerciseKind) {
+        exerciseState = EmptyExerciseState
+    }
 
     // GPU delegate 要求 Task 在创建它的线程上使用，因此把 helper 的构造也放到
     // analyzer executor 上，与 detectLiveStream() 保持同一线程。
@@ -170,7 +184,7 @@ private fun PoseCameraContent(onExit: () -> Unit) {
                             val points = landmarks?.map {
                                 PosePoint(it.x(), it.y(), it.visibility().orElse(1f))
                             }
-                            exerciseState = detector.update(
+                            exerciseState = currentDetector.update(
                                 points = points ?: emptyList(),
                                 timestampMs = System.currentTimeMillis(),
                             )
@@ -245,12 +259,13 @@ private fun PoseCameraContent(onExit: () -> Unit) {
 
         StatusCard(
             frame = frame,
-            exerciseName = detector.name,
+            exerciseKind = exerciseKind,
             repetitionCount = exerciseState.repetitionCount,
             exerciseState = exerciseState,
             errorMessage = errorMessage,
             cameraLabel = if (lensFacing == CameraSelector.LENS_FACING_FRONT) "前置" else "后置",
             delegateLabel = helper?.activeDelegate?.let(::delegateLabel) ?: "…",
+            onExerciseSelected = { exerciseName = it.name },
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .statusBarsPadding()
@@ -302,12 +317,13 @@ private fun PoseCameraContent(onExit: () -> Unit) {
 @Composable
 private fun StatusCard(
     frame: PoseFrame?,
-    exerciseName: String,
+    exerciseKind: ExerciseKind,
     repetitionCount: Int,
     exerciseState: ExerciseState,
     errorMessage: String?,
     cameraLabel: String,
     delegateLabel: String,
+    onExerciseSelected: (ExerciseKind) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val reduced = LocalReducedMotion.current
@@ -357,11 +373,9 @@ private fun StatusCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = exerciseName,
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    style = MaterialTheme.typography.titleMedium,
+                ExercisePicker(
+                    selected = exerciseKind,
+                    onSelected = onExerciseSelected,
                 )
                 Spacer(modifier = Modifier.weight(1f))
                 Text(
@@ -411,6 +425,77 @@ private fun StatusCard(
                 color = Color.White.copy(alpha = 0.6f),
                 style = MaterialTheme.typography.labelMedium,
             )
+        }
+    }
+}
+
+/**
+ * 动作选择胶囊。
+ *
+ * 训练中也能直接切换动作，不必退出重新进入；切换后检测器与计数都会重置。
+ * 用下拉菜单而不是循环切换按钮，让「有哪些动作可选」一眼可见。
+ */
+@Composable
+private fun ExercisePicker(
+    selected: ExerciseKind,
+    onSelected: (ExerciseKind) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+    val shape = RoundedCornerShape(percent = 50)
+
+    Box {
+        Surface(
+            color = Color.White.copy(alpha = 0.14f),
+            shape = shape,
+            modifier = Modifier
+                .clip(shape)
+                .clickable { expanded = true },
+        ) {
+            Row(
+                modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = selected.label,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Icon(
+                    imageVector = Icons.Filled.ArrowDropDown,
+                    contentDescription = "切换动作",
+                    tint = Color.White.copy(alpha = 0.8f),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+        ) {
+            ExerciseKind.entries.forEach { kind ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = kind.label,
+                            fontWeight = if (kind == selected) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Normal
+                            },
+                        )
+                    },
+                    onClick = {
+                        expanded = false
+                        if (kind != selected) {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onSelected(kind)
+                        }
+                    },
+                )
+            }
         }
     }
 }

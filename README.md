@@ -61,11 +61,14 @@ curl -L -o app/src/main/assets/pose_landmarker_lite.task \
   https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
 ```
 
-## 开合跳动作检测
+## 动作检测
 
-基于 Pose Landmarker 的 33 个关键点，实时识别开合跳并计数。
+基于 Pose Landmarker 的 33 个关键点，实时识别动作并计数。训练页顶部可切换
+「开合跳 / 波比跳」，切换后检测器与计数自动重置。
 
-### 判定方法
+### 开合跳
+
+#### 判定方法
 
 | 特征                  | 计算                           | 说明                                       |
 |-----------------------|--------------------------------|--------------------------------------------|
@@ -75,14 +78,31 @@ curl -L -o app/src/main/assets/pose_landmarker_lite.task \
 状态机：`UNKNOWN/CLOSED → OPEN → CLOSED`，每完成一次「收拢 → 展开 → 收拢」计数 +1。 采用「连续稳定帧（默认
 3）+ 最小相位间隔（默认 200ms）」防抖，避免关键点抖动造成误计数。
 
+### 波比跳
+
+#### 判定方法
+
+| 特征                        | 计算                                    | 说明                                     |
+|-----------------------------|-----------------------------------------|------------------------------------------|
+| 屈腿比例 `legFoldRatio`     | (踝中点 y − 髋中点 y) / 肩宽            | 直立时最大，下蹲/平板时明显缩小          |
+| 躯干比例 `torsoRatio`       | (髋中点 y − 肩中点 y) / 肩宽            | 直立时为正，躯干接近水平时趋近 0         |
+| 双手撑地 `handsOnFloor`     | 双腕 y 是否低于同侧膝盖，且身体处于低位 | 把波比跳与普通深蹲区分开                 |
+
+状态机：`UNKNOWN/STANDING → LOW → (PLANK) → STANDING`。只有低位阶段稳定出现过
+「双手撑地」，再回到直立姿势时才计数 +1，因此单纯深蹲或只弯腰碰膝都不会误计数。
+同样使用「连续稳定帧（默认 3）+ 最小相位间隔（默认 250ms）」防抖。
+
 ### 代码位置
 
-| 文件                                          | 职责                                           |
-|-----------------------------------------------|------------------------------------------------|
-| `pose/exercise/ExerciseDetector.kt`           | 通用 `ExerciseDetector` / `ExerciseState` 契约 |
-| `pose/exercise/JumpingJackDetector.kt`        | 开合跳实现（纯逻辑状态机，无 Android 依赖）    |
-| `pose/PosePoint.kt` / `pose/PoseLandmarks.kt` | 与 MediaPipe 解耦的关键点模型与索引            |
-| `app/src/test/.../JumpingJackDetectorTest.kt` | 9 个单元测试（含接口契约）                     |
+| 文件                                          | 职责                                                  |
+|-----------------------------------------------|-------------------------------------------------------|
+| `pose/exercise/ExerciseDetector.kt`           | 通用 `ExerciseDetector` / `ExerciseState` 契约        |
+| `pose/exercise/ExerciseKind.kt`               | 可训练动作清单，按枚举创建对应检测器                  |
+| `pose/exercise/JumpingJackDetector.kt`        | 开合跳实现（纯逻辑状态机，无 Android 依赖）           |
+| `pose/exercise/BurpeeDetector.kt`             | 波比跳实现（纯逻辑状态机，无 Android 依赖）           |
+| `pose/PosePoint.kt` / `pose/PoseLandmarks.kt` | 与 MediaPipe 解耦的关键点模型与索引                   |
+| `app/src/test/.../JumpingJackDetectorTest.kt` | 开合跳的 9 个单元测试（含接口契约）                   |
+| `app/src/test/.../BurpeeDetectorTest.kt`      | 波比跳的 11 个单元测试（相位、计数、防抖、重置）      |
 
 ### 扩展新动作
 
@@ -100,16 +120,20 @@ interface ExerciseDetector {
 新增动作（例如深蹲）只需：
 
 1. 实现 `ExerciseDetector`，在 `update()` 中返回自定义的 `ExerciseState` 实现；
-2. 将 `CameraScreen` 中的 `JumpingJackDetector()` 换为新实现即可，其余代码无需改动。
+2. 在 `ExerciseKind` 中登记名称并实现 `createDetector()`。
 
-动作特有的量化指标可通过 `ExerciseState.detail` 以文本形式补充展示。
+训练页的动作下拉菜单会自动列出新动作，`CameraScreen` 无需改动。动作特有的量化指标可通过
+`ExerciseState.detail` 以文本形式补充展示。
 
 ### 可调参数
 
-`JumpingJackDetector` 构造函数暴露：`openLegRatio`(1.3)、`closeLegRatio`(0.8)、
-`minVisibility`(0.5)、`stableFrames`(3)、`minPhaseDurationMs`(200)。
+- `JumpingJackDetector`：`openLegRatio`(1.3)、`closeLegRatio`(0.8)、`minVisibility`(0.5)、
+  `stableFrames`(3)、`minPhaseDurationMs`(200)。
+- `BurpeeDetector`：`standingTorsoRatio`(0.65)、`standingLegRatio`(1.15)、`lowLegRatio`(1.0)、
+  `plankTorsoRatio`(0.45)、`handKneeMarginRatio`(0.10)、`minVisibility`(0.5)、
+  `stableFrames`(3)、`minPhaseDurationMs`(250)。
 
-> 该方法假设人物正面朝向相机。侧身时肩宽测量不可靠，会暂停判定并提示「请让全身进入画面」。
+> 两种方法都假设人物正面朝向相机。侧身时肩宽测量不可靠，会暂停判定并提示「请让全身进入画面」。
 
 ### 运行
 
