@@ -3,6 +3,8 @@ package com.example.dolook.ui
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.SystemClock
+import android.util.Log
 import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -12,10 +14,24 @@ import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.VideoCapture
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -29,6 +45,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -38,6 +55,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -55,6 +73,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -63,6 +82,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -79,10 +101,12 @@ import com.example.dolook.ui.theme.CameraScrim
 import com.example.dolook.ui.theme.CameraScrimSoft
 import com.example.dolook.ui.theme.DoLookMotion
 import com.example.dolook.ui.theme.LocalReducedMotion
+import com.example.dolook.video.RawVideoRecorder
 import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarkerResult
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import kotlinx.coroutines.delay
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -94,6 +118,17 @@ private data class PoseFrame(
     val imageHeight: Int,
     val inferenceTimeMs: Long,
 )
+
+/** 录制流程的 UI 阶段，用于切换按钮形态与录制指示。 */
+private enum class RecordPhase { Idle, Starting, Recording, Saving }
+
+/** 一次性的录制结果提示（保存成功或失败），短暂显示后自动消失。 */
+private data class VideoNotice(val text: String, val isError: Boolean)
+
+/** 录制红：与 iOS 相机录制键接近的高饱和红，在深色画面上依然醒目。 */
+private val RecordRed = Color(0xFFFF453A)
+
+private const val CAMERA_TAG = "CameraScreen"
 
 @Composable
 fun CameraScreen(
@@ -199,6 +234,98 @@ private fun PoseCameraContent(onExit: () -> Unit) {
         }
     }
 
+    // 录制与姿态识别共用同一台相机：VideoCapture 录制相机的原始输出（不含骨架叠加），
+    // 与 Preview / ImageAnalysis 一起绑定；少数设备无法同时提供三路流时会自动退化。
+    val videoCapture = remember {
+        VideoCapture.withOutput(
+            Recorder.Builder()
+                .setQualitySelector(
+                    QualitySelector.from(
+                        Quality.FHD,
+                        FallbackStrategy.lowerQualityOrHigherThan(Quality.SD),
+                    ),
+                )
+                .build(),
+        )
+    }
+    val videoRecorder = remember(videoCapture) { RawVideoRecorder(context, videoCapture) }
+
+    // videoCaptureBound 为 false 表示当前设备不支持「边录制边识别」，录制按钮置灰。
+    var videoCaptureBound by remember { mutableStateOf(false) }
+    var recordPhase by remember { mutableStateOf(RecordPhase.Idle) }
+    var recordStartedAtMs by remember { mutableStateOf(0L) }
+    var recordElapsedMs by remember { mutableStateOf(0L) }
+    var videoNotice by remember { mutableStateOf<VideoNotice?>(null) }
+
+    // 录制计时只驱动 UI，真实时长以 CameraX 结束回调中的 stats 为准。
+    LaunchedEffect(recordPhase) {
+        if (recordPhase != RecordPhase.Recording) return@LaunchedEffect
+        while (true) {
+            recordElapsedMs = SystemClock.elapsedRealtime() - recordStartedAtMs
+            delay(200L)
+        }
+    }
+
+    // 保存/失败提示自动消失，不长期占用画面。
+    LaunchedEffect(videoNotice) {
+        if (videoNotice != null) {
+            delay(5_000L)
+            videoNotice = null
+        }
+    }
+
+    fun startRecording() {
+        if (!videoCaptureBound || recordPhase != RecordPhase.Idle) return
+        recordPhase = RecordPhase.Starting
+        val submitted = videoRecorder.start { event ->
+            when (event) {
+                RawVideoRecorder.Event.Started -> {
+                    // 在「准备中」阶段用户可能已点停止，此时不要回退到录制中。
+                    if (recordPhase == RecordPhase.Starting) {
+                        recordStartedAtMs = SystemClock.elapsedRealtime()
+                        recordElapsedMs = 0L
+                        recordPhase = RecordPhase.Recording
+                    }
+                }
+
+                is RawVideoRecorder.Event.Saved -> {
+                    recordPhase = RecordPhase.Idle
+                    recordElapsedMs = 0L
+                    val duration = event.video.durationMs
+                    videoNotice = VideoNotice(
+                        text = buildString {
+                            append("原始视频已保存至相册 ")
+                            append(RawVideoRecorder.RELATIVE_PATH)
+                            if (duration > 0) append(" · ${formatDuration(duration)}")
+                        },
+                        isError = false,
+                    )
+                }
+
+                is RawVideoRecorder.Event.Failed -> {
+                    recordPhase = RecordPhase.Idle
+                    recordElapsedMs = 0L
+                    videoNotice = VideoNotice(event.message, isError = true)
+                }
+            }
+        }
+        if (!submitted) recordPhase = RecordPhase.Idle
+    }
+
+    fun stopRecording() {
+        if (recordPhase != RecordPhase.Recording && recordPhase != RecordPhase.Starting) return
+        recordPhase = RecordPhase.Saving
+        videoRecorder.stop()
+    }
+
+    fun exitTraining() {
+        // 先停止录制再退出，让 CameraX 有机会把文件正常收尾写入相册。
+        if (recordPhase == RecordPhase.Recording || recordPhase == RecordPhase.Starting) {
+            stopRecording()
+        }
+        onExit()
+    }
+
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -207,11 +334,12 @@ private fun PoseCameraContent(onExit: () -> Unit) {
         }
     }
 
-    LaunchedEffect(lifecycleOwner, previewView, lensFacing, helper) {
+    LaunchedEffect(lifecycleOwner, previewView, lensFacing, helper, videoCapture) {
         // 等 helper 在 analyzer 线程上建好后再绑相机，避免首帧空跑。
         val currentHelper = helper ?: return@LaunchedEffect
         // 切换摄像头时先清空上一路的结果，避免骨架短暂错位。
         frame = null
+        videoCaptureBound = false
         runCatching {
             bindCameraUseCases(
                 context = context,
@@ -220,7 +348,16 @@ private fun PoseCameraContent(onExit: () -> Unit) {
                 analysisExecutor = analysisExecutor,
                 helper = currentHelper,
                 lensFacing = lensFacing,
+                videoCapture = videoCapture,
             )
+        }.onSuccess { videoSupported ->
+            videoCaptureBound = videoSupported
+            if (!videoSupported) {
+                videoNotice = VideoNotice(
+                    text = "当前设备不支持同时录制与姿态识别，录制已停用",
+                    isError = true,
+                )
+            }
         }.onFailure { error ->
             errorMessage = "相机启动失败: ${error.message}"
         }
@@ -228,6 +365,8 @@ private fun PoseCameraContent(onExit: () -> Unit) {
 
     DisposableEffect(Unit) {
         onDispose {
+            // 退出页面时确保录制停止并保存；之后 analyzer 线程才安全释放。
+            videoRecorder.stop()
             // clear() 必须与创建/推理同线程；shutdown() 会等待已提交任务完成。
             analysisExecutor.execute { helper?.clear() }
             analysisExecutor.shutdown()
@@ -265,6 +404,8 @@ private fun PoseCameraContent(onExit: () -> Unit) {
             errorMessage = errorMessage,
             cameraLabel = if (lensFacing == CameraSelector.LENS_FACING_FRONT) "前置" else "后置",
             delegateLabel = helper?.activeDelegate?.let(::delegateLabel) ?: "…",
+            recordPhase = recordPhase,
+            recordElapsedMs = recordElapsedMs,
             onExerciseSelected = { exerciseName = it.name },
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -272,38 +413,66 @@ private fun PoseCameraContent(onExit: () -> Unit) {
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         )
 
-        Row(
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(bottom = 36.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            CameraControlButton(
-                icon = Icons.Filled.Close,
-                contentDescription = "退出训练",
-                onClick = onExit,
-            )
-            CameraControlButton(
-                icon = Icons.Filled.Refresh,
-                contentDescription = "重置计数",
-                onClick = {
-                    detector.reset()
-                    exerciseState = EmptyExerciseState
-                },
-            )
-            CameraControlButton(
-                label = if (lensFacing == CameraSelector.LENS_FACING_FRONT) "后置" else "前置",
-                contentDescription = "切换摄像头",
-                onClick = {
-                    lensFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
-                        CameraSelector.LENS_FACING_BACK
-                    } else {
-                        CameraSelector.LENS_FACING_FRONT
-                    }
-                },
-            )
+            AnimatedVisibility(
+                visible = videoNotice != null,
+                enter = fadeIn(DoLookMotion.standard()),
+                exit = fadeOut(DoLookMotion.standard()),
+            ) {
+                videoNotice?.let { VideoNoticePill(it) }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CameraControlButton(
+                    icon = Icons.Filled.Close,
+                    contentDescription = "退出训练",
+                    onClick = ::exitTraining,
+                )
+                CameraControlButton(
+                    icon = Icons.Filled.Refresh,
+                    contentDescription = "重置计数",
+                    onClick = {
+                        detector.reset()
+                        exerciseState = EmptyExerciseState
+                    },
+                )
+                RecordButton(
+                    phase = recordPhase,
+                    enabled = videoCaptureBound,
+                    onClick = {
+                        if (recordPhase == RecordPhase.Recording ||
+                            recordPhase == RecordPhase.Starting
+                        ) {
+                            stopRecording()
+                        } else {
+                            startRecording()
+                        }
+                    },
+                )
+                CameraControlButton(
+                    label = if (lensFacing == CameraSelector.LENS_FACING_FRONT) "后置" else "前置",
+                    contentDescription = "切换摄像头",
+                    // 录制中切换镜头会中断当前视频，因此只在空闲时允许。
+                    enabled = recordPhase == RecordPhase.Idle,
+                    onClick = {
+                        lensFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                            CameraSelector.LENS_FACING_BACK
+                        } else {
+                            CameraSelector.LENS_FACING_FRONT
+                        }
+                    },
+                )
+            }
         }
     }
 }
@@ -323,6 +492,8 @@ private fun StatusCard(
     errorMessage: String?,
     cameraLabel: String,
     delegateLabel: String,
+    recordPhase: RecordPhase,
+    recordElapsedMs: Long,
     onExerciseSelected: (ExerciseKind) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -378,6 +549,10 @@ private fun StatusCard(
                     onSelected = onExerciseSelected,
                 )
                 Spacer(modifier = Modifier.weight(1f))
+                if (recordPhase != RecordPhase.Idle) {
+                    RecordingBadge(phase = recordPhase, elapsedMs = recordElapsedMs)
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
                 Text(
                     text = "$cameraLabel · $delegateLabel",
                     color = Color.White.copy(alpha = 0.6f),
@@ -424,6 +599,156 @@ private fun StatusCard(
                 text = if (frame == null) "正在等待画面…" else detailText,
                 color = Color.White.copy(alpha = 0.6f),
                 style = MaterialTheme.typography.labelMedium,
+            )
+        }
+    }
+}
+
+/**
+ * 状态卡右上角的录制指示：红点 + 时长。
+ *
+ * 红点做缓慢呼吸（减弱动效时保持静止），强调「正在录制」这一持续状态；
+ * 时长使用等宽数字，避免秒数变化时布局抖动。
+ */
+@Composable
+private fun RecordingBadge(phase: RecordPhase, elapsedMs: Long) {
+    val reduced = LocalReducedMotion.current
+    val transition = rememberInfiniteTransition(label = "recordingDot")
+    val pulse by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.25f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 700),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "recordingDotAlpha",
+    )
+    val dotAlpha = if (reduced) 1f else pulse
+
+    Surface(
+        color = Color.White.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(percent = 50),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(RecordRed.copy(alpha = dotAlpha)),
+            )
+            Text(
+                text = when (phase) {
+                    RecordPhase.Starting -> "准备中"
+                    RecordPhase.Recording -> "REC ${formatDuration(elapsedMs)}"
+                    RecordPhase.Saving -> "保存中"
+                    RecordPhase.Idle -> ""
+                },
+                color = Color.White,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+            )
+        }
+    }
+}
+
+/** 保存成功 / 失败的短暂提示条，悬在底部控制排上方。 */
+@Composable
+private fun VideoNoticePill(notice: VideoNotice) {
+    val accent = if (notice.isError) RecordRed else Color(0xFF30D158)
+    Surface(
+        color = Color.Black.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(percent = 50),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(accent),
+            )
+            Text(
+                text = notice.text,
+                color = Color.White,
+                style = MaterialTheme.typography.labelMedium,
+            )
+        }
+    }
+}
+
+/**
+ * 录制按钮：白色圆环 + 红色实心圆；录制中变为红色圆角方块（停止）。
+ *
+ * 与相机原生录制按钮保持一致的肌肉记忆；准备/保存阶段显示进度圈并禁用点击，
+ * 避免重复触发。没有可用的录制用例时整体降透明度，但仍保留位置以免布局跳动。
+ */
+@Composable
+private fun RecordButton(
+    phase: RecordPhase,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val active = phase == RecordPhase.Recording
+    val busy = phase == RecordPhase.Starting || phase == RecordPhase.Saving
+    val description = when (phase) {
+        RecordPhase.Idle -> "开始录制原始视频"
+        RecordPhase.Starting -> "正在启动录制"
+        RecordPhase.Recording -> "停止录制原始视频"
+        RecordPhase.Saving -> "正在保存视频"
+    }
+
+    Box(
+        modifier = modifier
+            .size(72.dp)
+            .alpha(if (enabled) 1f else 0.4f)
+            .pressScale(interactionSource = interactionSource, pressedScale = 0.9f)
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.35f))
+            .border(width = 4.dp, color = Color.White, shape = CircleShape)
+            .semantics { contentDescription = description }
+            .clickable(
+                enabled = enabled && !busy,
+                onClickLabel = description,
+                role = Role.Button,
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onClick()
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            busy -> CircularProgressIndicator(
+                modifier = Modifier.size(24.dp),
+                color = Color.White,
+                strokeWidth = 2.dp,
+            )
+
+            active -> Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(RecordRed),
+            )
+
+            else -> Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(RecordRed),
             )
         }
     }
@@ -513,6 +838,7 @@ private fun CameraControlButton(
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
     label: String? = null,
+    enabled: Boolean = true,
 ) {
     val haptics = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
@@ -520,10 +846,14 @@ private fun CameraControlButton(
     Box(
         modifier = modifier
             .size(60.dp)
+            .alpha(if (enabled) 1f else 0.4f)
             .pressScale(interactionSource = interactionSource, pressedScale = 0.9f)
             .clip(CircleShape)
             .background(CameraScrimSoft)
             .clickable(
+                enabled = enabled,
+                onClickLabel = contentDescription,
+                role = Role.Button,
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = {
@@ -601,6 +931,14 @@ private fun PermissionRequest(onRequest: () -> Unit) {
     }
 }
 
+/** 将毫秒格式化为 `mm:ss`；时长超过 99 分钟时分钟数继续累加。 */
+private fun formatDuration(durationMs: Long): String {
+    val totalSeconds = (durationMs / 1_000L).coerceAtLeast(0L)
+    val minutes = totalSeconds / 60
+    val seconds = totalSeconds % 60
+    return "${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}"
+}
+
 private fun delegateLabel(delegate: Delegate): String =
     when (delegate) {
         Delegate.GPU -> "GPU"
@@ -623,10 +961,13 @@ private suspend fun <T> Executor.runAsync(block: () -> T): T =
     }
 
 /**
- * 创建并绑定 CameraX 的 [Preview] 与 [ImageAnalysis] 用例。
+ * 创建并绑定 CameraX 的 [Preview]、[ImageAnalysis] 与录制用例。
  *
  * [ImageAnalysis] 配置为 RGBA_8888 输出（MediaPipe 要求），并采用
  * KEEP_ONLY_LATEST 背压策略以避免帧堆积导致的延迟。
+ *
+ * @return 是否成功同时绑定录制用例。部分设备无法提供「预览 + 推理 + 录制」三路流，
+ *   此时会退化为仅预览与推理，返回 false 由 UI 禁用录制入口。
  */
 private suspend fun bindCameraUseCases(
     context: Context,
@@ -635,7 +976,8 @@ private suspend fun bindCameraUseCases(
     analysisExecutor: Executor,
     helper: PoseLandmarkerHelper,
     lensFacing: Int,
-) {
+    videoCapture: VideoCapture<Recorder>,
+): Boolean {
     val cameraProvider = context.awaitCameraProvider()
 
     val cameraSelector = CameraSelector.Builder()
@@ -669,12 +1011,27 @@ private suspend fun bindCameraUseCases(
         }
 
     cameraProvider.unbindAll()
-    cameraProvider.bindToLifecycle(
-        lifecycleOwner,
-        cameraSelector,
-        preview,
-        imageAnalysis,
-    )
+    return try {
+        cameraProvider.bindToLifecycle(
+            lifecycleOwner,
+            cameraSelector,
+            preview,
+            imageAnalysis,
+            videoCapture,
+        )
+        true
+    } catch (t: Throwable) {
+        // 三路流并非所有设备都支持；录制不可用时仍保证姿态识别可用。
+        Log.w(CAMERA_TAG, "无法同时绑定预览、推理与录制用例，退化为仅姿态识别", t)
+        cameraProvider.unbindAll()
+        cameraProvider.bindToLifecycle(
+            lifecycleOwner,
+            cameraSelector,
+            preview,
+            imageAnalysis,
+        )
+        false
+    }
 }
 
 private suspend fun Context.awaitCameraProvider(): ProcessCameraProvider =

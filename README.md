@@ -61,6 +61,37 @@ curl -L -o app/src/main/assets/pose_landmarker_lite.task \
   https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
 ```
 
+## 原始视频录制
+
+训练页底部新增红色录制键：把 CameraX 采集到的原始相机画面录成 MP4（**不含**叠加的骨架），
+并保存到系统相册的 `Movies/DoLook/` 目录。
+
+### 行为与取舍
+
+- **只录原始画面**：`VideoCapture` 与 `Preview` / `ImageAnalysis` 并排绑定，骨架绘制在 Compose /
+  `Canvas` 层，因此视频里只有真实画面，方便回看动作或用于离线分析。
+- **无音频、无额外权限**：不调用 `withAudioEnabled()`，因此不需要 `RECORD_AUDIO`；Android 10+
+  通过 MediaStore 写入相册，也不需要存储权限。
+- **三路流回退**：部分设备无法同时提供「预览 + 推理 + 录制」三路流时，自动退化为「预览 + 推理」，
+  录制按钮置灰并给出提示，姿态识别不受影响。
+- **录制限制**：录制期间禁用镜头切换，避免中途更换摄像头导致文件损坏；退出训练会先停止录制，
+  文件由 CameraX 完成收尾后写入相册。
+- **文件命名**：`DoLook_yyyyMMdd_HHmmss.mp4`，时长上限与画质由 CameraX `Recorder` 决定
+  （优先 FHD，不支持时自动降低）。
+
+### 代码位置
+
+| 文件 | 职责 |
+|------|------|
+| `video/RawVideoRecorder.kt` | 封装 CameraX `VideoCapture`：MediaStore 输出、开始/停止、错误映射 |
+| `ui/CameraScreen.kt` | 绑定录制用例、录制按钮、录制计时与保存提示 |
+
+### 手动验证
+
+1. 进入训练页，点击底部红色录制键，右上角出现 `● REC mm:ss` 计时；
+2. 点击停止（红色圆点变为圆角方块），底部提示「原始视频已保存至相册 Movies/DoLook」；
+3. 在系统相册/文件管理器的 `Movies/DoLook/` 下可播放该视频，且画面中没有骨架叠加。
+
 ## 动作检测
 
 基于 Pose Landmarker 的 33 个关键点，实时识别动作并计数。训练页顶部可切换
