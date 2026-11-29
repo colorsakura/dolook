@@ -29,6 +29,7 @@ enum class BurpeePhase {
  * @param torsoRatio 肩到髋的垂直距离 / 肩宽，用于衡量躯干是否接近水平。
  * @param handsOnFloor 双手是否已撑到膝盖以下且身体处于低位。
  * @param feedback 面向用户的实时提示。
+ * @param score 本次训练的评分汇总，尚未完成动作时为 null。
  */
 data class BurpeeState(
     override val repetitionCount: Int = 0,
@@ -37,6 +38,7 @@ data class BurpeeState(
     val torsoRatio: Float = 0f,
     val handsOnFloor: Boolean = false,
     override val feedback: String = "准备开始",
+    override val score: ScoreSummary? = null,
 ) : ExerciseState {
 
     /** 平板支撑阶段视为动作到位。 */
@@ -106,6 +108,9 @@ class BurpeeDetector(
     private var torsoRatio = 0f
     private var handsOnFloor = false
 
+    /** 每次动作完成后归档得分，并在本次重复内保留最高质量帧。 */
+    private val scorer = RepScorer()
+
     /** 清空计数与内部状态。 */
     override fun reset() {
         repetitionCount = 0
@@ -118,6 +123,7 @@ class BurpeeDetector(
         legFoldRatio = 0f
         torsoRatio = 0f
         handsOnFloor = false
+        scorer.reset()
     }
 
     /**
@@ -139,6 +145,7 @@ class BurpeeDetector(
         legFoldRatio = metrics.legFoldRatio
         torsoRatio = metrics.torsoRatio
         handsOnFloor = metrics.handsBelowKnees && metrics.bodyLow
+        scorer.sample(qualityOf(metrics))
 
         val standingPose = metrics.torsoRatio >= standingTorsoRatio &&
             metrics.legFoldRatio >= standingLegRatio &&
@@ -192,7 +199,13 @@ class BurpeeDetector(
     }
 
     private fun finishRepetition(timestampMs: Long) {
-        if (sawHandsOnFloor) repetitionCount++
+        if (sawHandsOnFloor) {
+            repetitionCount++
+            scorer.finishRepetition()
+        } else {
+            // 未撑地、未形成完整波比跳：不计入评分序列。
+            scorer.discardCurrentRepetition()
+        }
         sawHandsOnFloor = false
         phase = BurpeePhase.STANDING
         lastPhaseChangeMs = timestampMs
@@ -221,7 +234,35 @@ class BurpeeDetector(
         torsoRatio = torsoRatio,
         handsOnFloor = handsOnFloor,
         feedback = feedback,
+        score = scorer.summary(),
     )
+
+    /**
+     * 把一帧姿态换算成 0…1 的动作质量。
+     *
+     * - 平板（50%）：躯干越接近水平、且持续到「双手撑地」的帧，得分越高；
+     *   这是区分「完整波比跳」与「下蹲摸地」的关键，因此权重最大；
+     * - 下蹲深度（25%）：髋到踝的垂直距离越接近低位阈值，得分越高；
+     * - 撑地（15%）：双手是否都落到膝盖以下；
+     * - 对称（10%）：左右手腕高度差越小，双手越同步。
+     *
+     * 权重合计为 1，动作做满（平板到位、撑地、左右对称）时为 100 分。
+     */
+    private fun qualityOf(metrics: Metrics): Float {
+        val depthSpan = (standingLegRatio - lowLegRatio).coerceAtLeast(MIN_SCORE_SPAN)
+        val depth = ((standingLegRatio - metrics.legFoldRatio) / depthSpan)
+            .coerceIn(0f, 1f)
+        val hands = if (metrics.handsBelowKnees && metrics.bodyLow) 1f else 0f
+        val plankSpan = (standingTorsoRatio - plankTorsoRatio).coerceAtLeast(MIN_SCORE_SPAN)
+        val plank = ((standingTorsoRatio - metrics.torsoRatio) / plankSpan)
+            .coerceIn(0f, 1f)
+        val symmetry = (1f - metrics.wristYDifference / metrics.shoulderSeparation)
+            .coerceIn(0f, 1f)
+        return WEIGHT_PLANK * plank +
+            WEIGHT_DEPTH * depth +
+            WEIGHT_HANDS * hands +
+            WEIGHT_SYMMETRY * symmetry
+    }
 
     private fun measure(points: List<PosePoint>): Metrics? {
         if (points.size < PoseLandmarks.COUNT) return null
@@ -265,12 +306,15 @@ class BurpeeDetector(
                 rightWrist.y >= rightKnee.y - handKneeMargin
 
         val bodyLow = legFoldRatio <= lowLegRatio
+        val wristYDifference = abs(leftWrist.y - rightWrist.y)
 
         return Metrics(
             torsoRatio = torsoRatio,
             legFoldRatio = legFoldRatio,
             bodyLow = bodyLow,
             handsBelowKnees = handsBelowKnees,
+            wristYDifference = wristYDifference,
+            shoulderSeparation = shoulderSeparation,
         )
     }
 
@@ -279,10 +323,21 @@ class BurpeeDetector(
         val legFoldRatio: Float,
         val bodyLow: Boolean,
         val handsBelowKnees: Boolean,
+        val wristYDifference: Float,
+        val shoulderSeparation: Float,
     )
 
     private companion object {
         /** 肩宽过窄说明人物侧身或距离过远，此时测量不可靠。 */
         const val MIN_SHOULDER_SEPARATION = 0.02f
+
+        /** 平板 / 下蹲深度 / 撑地 / 左右对称在总分中的权重，合计为 1。 */
+        const val WEIGHT_PLANK = 0.50f
+        const val WEIGHT_DEPTH = 0.25f
+        const val WEIGHT_HANDS = 0.15f
+        const val WEIGHT_SYMMETRY = 0.10f
+
+        /** 防止阈值配置异常时除以 0。 */
+        const val MIN_SCORE_SPAN = 0.01f
     }
 }

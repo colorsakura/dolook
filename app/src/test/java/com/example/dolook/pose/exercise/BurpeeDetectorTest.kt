@@ -4,6 +4,7 @@ import com.example.dolook.pose.PoseLandmarks
 import com.example.dolook.pose.PosePoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -91,6 +92,49 @@ class BurpeeDetectorTest {
 
         assertEquals(0, state.repetitionCount)
         assertEquals(BurpeePhase.STANDING, state.phase)
+        assertNull(state.score)
+    }
+
+    @Test
+    fun `full burpee with plank scores higher than crouch without plank`() {
+        val fullDetector = newDetector()
+        val fullClock = FrameClock()
+        fullClock.feed(fullDetector, standingPose(), STABLE_FRAMES)
+        fullClock.feed(fullDetector, handsOnFloorPose(), STABLE_FRAMES)
+        fullClock.feed(fullDetector, plankPose(), STABLE_FRAMES)
+        val fullState = fullClock.feed(fullDetector, standingPose(), STABLE_FRAMES + 1)
+
+        val shallowDetector = newDetector()
+        val shallowClock = FrameClock()
+        shallowClock.feed(shallowDetector, standingPose(), STABLE_FRAMES)
+        shallowClock.feed(shallowDetector, handsOnFloorPose(), STABLE_FRAMES)
+        val shallowState = shallowClock.feed(shallowDetector, standingPose(), STABLE_FRAMES + 1)
+
+        assertEquals(1, fullState.repetitionCount)
+        assertEquals(100, fullState.score?.lastRepScore)
+        assertEquals(1, shallowState.repetitionCount)
+        assertEquals(50, shallowState.score?.lastRepScore)
+        assertTrue(
+            "平板阶段应显著提高得分",
+            (fullState.score?.lastRepScore ?: 0) > (shallowState.score?.lastRepScore ?: 0),
+        )
+    }
+
+    @Test
+    fun `scores multiple repetitions consistently`() {
+        val detector = newDetector()
+        val clock = FrameClock()
+
+        repeat(2) {
+            clock.feed(detector, standingPose(), STABLE_FRAMES)
+            clock.feed(detector, handsOnFloorPose(), STABLE_FRAMES)
+            clock.feed(detector, plankPose(), STABLE_FRAMES)
+            clock.feed(detector, standingPose(), STABLE_FRAMES + 1)
+        }
+
+        val state = detector.update(standingPose(), clock.time)
+        assertEquals(2, state.score?.scoredReps)
+        assertEquals(100, state.score?.averageScore)
     }
 
     @Test

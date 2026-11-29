@@ -26,6 +26,7 @@ enum class JumpingJackPhase {
  * @param handsAboveShoulders 双手是否都高于同侧肩膀。
  * @param handsAboveHead 双手是否都高于鼻尖（约等于举过头顶）。
  * @param feedback 面向用户的实时提示。
+ * @param score 本次训练的评分汇总，尚未完成动作时为 null。
  */
 data class JumpingJackState(
     override val repetitionCount: Int = 0,
@@ -34,6 +35,7 @@ data class JumpingJackState(
     val handsAboveShoulders: Boolean = false,
     val handsAboveHead: Boolean = false,
     override val feedback: String = "准备开始",
+    override val score: ScoreSummary? = null,
 ) : ExerciseState {
 
     /** 展开阶段视为动作到位。 */
@@ -82,6 +84,9 @@ class JumpingJackDetector(
     private var handsAboveShoulders = false
     private var handsAboveHead = false
 
+    /** 每次动作完成后归档得分，并在本次重复内保留最高质量帧。 */
+    private val scorer = RepScorer()
+
     /** 清空计数与内部状态。 */
     override fun reset() {
         repetitionCount = 0
@@ -92,6 +97,7 @@ class JumpingJackDetector(
         legRatio = 0f
         handsAboveShoulders = false
         handsAboveHead = false
+        scorer.reset()
     }
 
     /**
@@ -113,6 +119,7 @@ class JumpingJackDetector(
         legRatio = metrics.legRatio
         handsAboveShoulders = metrics.handsAboveShoulders
         handsAboveHead = metrics.handsAboveHead
+        scorer.sample(qualityOf(metrics))
 
         val legsOpen = metrics.legRatio >= openLegRatio
         val legsClosed = metrics.legRatio <= closeLegRatio
@@ -131,6 +138,7 @@ class JumpingJackDetector(
                     phase = JumpingJackPhase.CLOSED
                     lastPhaseChangeMs = timestampMs
                     repetitionCount++
+                    scorer.finishRepetition()
                 }
             }
 
@@ -164,7 +172,33 @@ class JumpingJackDetector(
         handsAboveShoulders = handsAboveShoulders,
         handsAboveHead = handsAboveHead,
         feedback = feedback,
+        score = scorer.summary(),
     )
+
+    /**
+     * 把一帧姿态换算成 0…1 的动作质量。
+     *
+     * - 幅度（50%）：腿张开比例相对「目标比例」的完成度，超过目标按满分计，
+     *   鼓励把动作做满而不是刚好越过计数阈值；
+     * - 手臂（35%）：举过头顶得满分，仅高过肩膀得部分分；
+     * - 对称（15%）：左右脚踝、左右手腕的高度差越小越好，识别「一只手快、
+     *   一只手慢」这类不平衡。
+     *
+     * 三个权重之和为 1，因此动作做满时质量为 1.0，对应 100 分。
+     */
+    private fun qualityOf(metrics: Metrics): Float {
+        val targetLegRatio = openLegRatio * OPEN_RATIO_TARGET_FACTOR
+        val span = (targetLegRatio - closeLegRatio).coerceAtLeast(MIN_SCORE_SPAN)
+        val openness = ((metrics.legRatio - closeLegRatio) / span).coerceIn(0f, 1f)
+        val arms = when {
+            metrics.handsAboveHead -> 1f
+            metrics.handsAboveShoulders -> PARTIAL_ARM_CREDIT
+            else -> 0f
+        }
+        return WEIGHT_OPENNESS * openness +
+            WEIGHT_ARMS * arms +
+            WEIGHT_SYMMETRY * metrics.symmetry
+    }
 
     private fun measure(points: List<PosePoint>): Metrics? {
         if (points.size < PoseLandmarks.COUNT) return null
@@ -195,17 +229,37 @@ class JumpingJackDetector(
         val handsAboveHead =
             leftWrist.y < nose.y && rightWrist.y < nose.y
 
-        return Metrics(legRatio, handsAboveShoulders, handsAboveHead)
+        // 左右脚踝与手腕的高度差：差值越小，动作越对称。
+        val sideYDifference = abs(leftAnkle.y - rightAnkle.y) +
+            abs(leftWrist.y - rightWrist.y)
+        val symmetry = (1f - sideYDifference / shoulderSeparation).coerceIn(0f, 1f)
+
+        return Metrics(legRatio, handsAboveShoulders, handsAboveHead, symmetry)
     }
 
     private data class Metrics(
         val legRatio: Float,
         val handsAboveShoulders: Boolean,
         val handsAboveHead: Boolean,
+        val symmetry: Float,
     )
 
     private companion object {
         /** 肩宽过窄说明人物侧身或距离过远，此时测量不可靠。 */
         const val MIN_SHOULDER_SEPARATION = 0.02f
+
+        /** 评分目标腿开比例相对计数阈值的倍数：越过阈值越多，幅度分越高。 */
+        const val OPEN_RATIO_TARGET_FACTOR = 1.25f
+
+        /** 手臂只高过肩膀（未过头顶）时给的部分分。 */
+        const val PARTIAL_ARM_CREDIT = 0.55f
+
+        /** 幅度 / 手臂 / 对称三项在总分中的权重，合计为 1。 */
+        const val WEIGHT_OPENNESS = 0.50f
+        const val WEIGHT_ARMS = 0.35f
+        const val WEIGHT_SYMMETRY = 0.15f
+
+        /** 防止阈值配置异常时除以 0。 */
+        const val MIN_SCORE_SPAN = 0.01f
     }
 }

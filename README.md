@@ -166,6 +166,67 @@ interface ExerciseDetector {
 
 > 两种方法都假设人物正面朝向相机。侧身时肩宽测量不可靠，会暂停判定并提示「请让全身进入画面」。
 
+## 动作评分
+
+在计数之上，每完成一次动作给出 0–100 的动作质量分，训练页实时显示
+「本次得分 · 等级 · 本次训练均分」。
+
+### 评分时机
+
+评分看的是「这一次动作做到最好的那一帧」，而不是结束帧：检测器每帧把动作质量（0…1）
+交给 `RepScorer`，只保留本次重复内的最高质量；动作完成并计数时换算成 0–100 分并归档。
+未达成的动作（如只下蹲、没撑地的波比跳）整次丢弃，不进入评分序列。这样关键点抖动
+不会拉低得分，评分也只产生在完整动作上。
+
+### 评分维度
+
+| 动作 | 维度（权重） | 说明 |
+|------|--------------|------|
+| 开合跳 | 幅度 50% / 手臂 35% / 对称 15% | 幅度以 `openLegRatio × 1.25` 为目标，越接近满分越高；手臂过顶满分、仅过肩得部分分；左右脚踝/手腕高度差越小越对称 |
+| 波比跳 | 平板 50% / 下蹲深度 25% / 撑地 15% / 对称 10% | 躯干接近水平且双手撑地是完整波比跳的关键，权重最高；深度按下蹲阈值归一化；左右手腕高度差衡量双手是否同步 |
+
+各维度权重之和为 1，动作做满时即 100 分。
+
+### 等级
+
+| 分数 | 等级 |
+|------|------|
+| 90–100 | 优秀 |
+| 75–89 | 良好 |
+| 60–74 | 及格 |
+| 0–59 | 待改进 |
+
+等级只用于 UI 的文案与配色，底层分数始终保留，便于看出进步幅度。
+
+### 代码位置
+
+| 文件 | 职责 |
+|------|------|
+| `pose/exercise/ExerciseScore.kt` | `ScoreGrade` 等级映射、`ScoreSummary` 汇总、`RepScorer` 单次训练评分器 |
+| `pose/exercise/JumpingJackDetector.kt` | 开合跳的动作质量计算（幅度/手臂/对称） |
+| `pose/exercise/BurpeeDetector.kt` | 波比跳的动作质量计算（平板/深度/撑地/对称） |
+| `ui/CameraScreen.kt` | `StatusCard` 内 `ScoreReadout`：本次得分、等级与均分 |
+| `app/src/test/.../ExerciseScoreTest.kt` | 评分器与等级阈值的单元测试 |
+
+### 扩展新动作
+
+实现 `ExerciseDetector` 时接入评分只需三步：
+
+1. 在 `update()` 中每帧调用 `scorer.sample(quality)`，`quality` 取值 0…1；
+2. 在计数 `repetitionCount++` 的同一处调用 `scorer.finishRepetition()`；
+   未达成的动作调用 `scorer.discardCurrentRepetition()`；
+3. 状态对象里用 `override val score: ScoreSummary? = scorer.summary()` 暴露汇总。
+
+`CameraScreen` 只读取 `ExerciseState.score`，新增动作无需改动 UI。
+
+### 可调参数
+
+- `ScoreGrade`：`FAIR_MIN`(60)、`GOOD_MIN`(75)、`EXCELLENT_MIN`(90)。
+- `JumpingJackDetector`：`OPEN_RATIO_TARGET_FACTOR`(1.25)、`PARTIAL_ARM_CREDIT`(0.55)、
+  权重 `WEIGHT_OPENNESS`(0.50) / `WEIGHT_ARMS`(0.35) / `WEIGHT_SYMMETRY`(0.15)。
+- `BurpeeDetector`：权重 `WEIGHT_PLANK`(0.50) / `WEIGHT_DEPTH`(0.25) / `WEIGHT_HANDS`(0.15) /
+  `WEIGHT_SYMMETRY`(0.10)。
+
 ### 运行
 
 需要一台带摄像头的真机（模拟器无法提供有效相机帧）：

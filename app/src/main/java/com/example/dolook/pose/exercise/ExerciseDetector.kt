@@ -51,6 +51,15 @@ interface ExerciseState {
     /** 可选的补充信息（如量化指标），用于调试展示；无则为 null。 */
     val detail: String?
         get() = null
+
+    /**
+     * 本次训练的评分汇总。
+     *
+     * 尚未完成任何一次动作时为 null；完成第一次动作后才开始评分，
+     * 因此 UI 应把 null 视为「还没有得分」而不是 0 分。
+     */
+    val score: ScoreSummary?
+        get() = null
 }
 
 /** 尚未开始或尚未识别到动作时的占位状态。 */

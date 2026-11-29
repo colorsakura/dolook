@@ -4,6 +4,7 @@ import com.example.dolook.pose.PoseLandmarks
 import com.example.dolook.pose.PosePoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -72,6 +73,54 @@ class JumpingJackDetectorTest {
         }
 
         assertEquals(3, detector.repetitionCount)
+    }
+
+    @Test
+    fun `no score before the first completed repetition`() {
+        val detector = newDetector()
+        var time = 0L
+
+        repeat(STABLE_FRAMES) { detector.update(openPose(), time); time += FRAME_INTERVAL_MS }
+
+        assertNull(detector.update(openPose(), time).score)
+    }
+
+    @Test
+    fun `full range repetition earns full score`() {
+        val detector = newDetector()
+        var time = 0L
+
+        repeat(STABLE_FRAMES) { detector.update(closedPose(), time); time += FRAME_INTERVAL_MS }
+        repeat(STABLE_FRAMES) { detector.update(openPose(), time); time += FRAME_INTERVAL_MS }
+        val state = repeatFrames(STABLE_FRAMES) {
+            val result = detector.update(closedPose(), time)
+            time += FRAME_INTERVAL_MS
+            result
+        }
+
+        assertEquals(1, state.repetitionCount)
+        assertEquals(100, state.score?.lastRepScore)
+        assertEquals(100, state.score?.averageScore)
+        assertEquals(1, state.score?.scoredReps)
+    }
+
+    @Test
+    fun `barely open arms not overhead earns a lower score`() {
+        val detector = newDetector()
+        var time = 0L
+
+        repeat(STABLE_FRAMES) { detector.update(closedPose(), time); time += FRAME_INTERVAL_MS }
+        repeat(STABLE_FRAMES) { detector.update(barelyOpenPose(), time); time += FRAME_INTERVAL_MS }
+        val state = repeatFrames(STABLE_FRAMES) {
+            val result = detector.update(closedPose(), time)
+            time += FRAME_INTERVAL_MS
+            result
+        }
+
+        assertEquals(1, state.repetitionCount)
+        val score = state.score?.lastRepScore ?: error("完成一次后应有评分")
+        assertTrue("幅度刚好达标时得分应明显低于满分，实际 $score", score < 80)
+        assertTrue("动作仍然达标，得分不应低于及格线，实际 $score", score >= 60)
     }
 
     @Test
@@ -166,6 +215,17 @@ class JumpingJackDetectorTest {
         this[PoseLandmarks.RIGHT_WRIST] = PosePoint(0.70f, 0.05f)
         this[PoseLandmarks.LEFT_ANKLE] = PosePoint(0.30f, 0.90f)
         this[PoseLandmarks.RIGHT_ANKLE] = PosePoint(0.70f, 0.90f)
+    }
+
+    /**
+     * 勉强达标的展开姿势：肩距 0.2，踝距 0.27 → 比例 1.35（略高于 openLegRatio）；
+     * 双手只高过肩膀、未举过头顶。
+     */
+    private fun barelyOpenPose(): List<PosePoint> = closedPose().toMutableList().apply {
+        this[PoseLandmarks.LEFT_WRIST] = PosePoint(0.30f, 0.20f)
+        this[PoseLandmarks.RIGHT_WRIST] = PosePoint(0.70f, 0.20f)
+        this[PoseLandmarks.LEFT_ANKLE] = PosePoint(0.365f, 0.90f)
+        this[PoseLandmarks.RIGHT_ANKLE] = PosePoint(0.635f, 0.90f)
     }
 
     private companion object {

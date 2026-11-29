@@ -96,6 +96,8 @@ import com.example.dolook.pose.exercise.EmptyExerciseState
 import com.example.dolook.pose.exercise.ExerciseDetector
 import com.example.dolook.pose.exercise.ExerciseKind
 import com.example.dolook.pose.exercise.ExerciseState
+import com.example.dolook.pose.exercise.ScoreGrade
+import com.example.dolook.pose.exercise.ScoreSummary
 import com.example.dolook.ui.components.pressScale
 import com.example.dolook.ui.theme.CameraScrim
 import com.example.dolook.ui.theme.CameraScrimSoft
@@ -560,26 +562,36 @@ private fun StatusCard(
                 )
             }
 
-            Row(verticalAlignment = Alignment.Bottom) {
-                Text(
-                    text = repetitionCount.toString(),
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.displaySmall.copy(
-                        // 等宽数字，计数跳动时宽度不抖。
-                        fontFeatureSettings = "tnum",
-                    ),
-                    modifier = Modifier.graphicsLayer {
-                        scaleX = countPulse.value
-                        scaleY = countPulse.value
-                    },
-                )
-                Text(
-                    text = "次",
-                    color = Color.White.copy(alpha = 0.7f),
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(start = 6.dp, bottom = 4.dp),
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    Text(
+                        text = repetitionCount.toString(),
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.displaySmall.copy(
+                            // 等宽数字，计数跳动时宽度不抖。
+                            fontFeatureSettings = "tnum",
+                        ),
+                        modifier = Modifier.graphicsLayer {
+                            scaleX = countPulse.value
+                            scaleY = countPulse.value
+                        },
+                    )
+                    Text(
+                        text = "次",
+                        color = Color.White.copy(alpha = 0.7f),
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(start = 6.dp, bottom = 4.dp),
+                    )
+                }
+                // 完成动作前不显示评分区域，避免出现无意义的 0 分。
+                exerciseState.score?.let { ScoreReadout(it) }
             }
 
             Text(
@@ -602,6 +614,66 @@ private fun StatusCard(
             )
         }
     }
+}
+
+/**
+ * 状态卡右侧的动作评分读数：本次得分 + 等级 + 本次训练均分。
+ *
+ * 分数沿用反馈文字同一套颜色语义（绿=到位、橙=及格、红=待改进），
+ * 让「分数」和「实时提示」读起来是同一件事的两个侧面，而不是两套独立语言。
+ * 完成第一次动作前整块不渲染，避免用 0 分打击用户。
+ */
+@Composable
+private fun ScoreReadout(
+    score: ScoreSummary,
+    modifier: Modifier = Modifier,
+) {
+    val tint by animateColorAsState(
+        targetValue = score.lastGrade.tint(),
+        animationSpec = DoLookMotion.standard(),
+        label = "scoreTint",
+    )
+
+    Column(
+        modifier = modifier.semantics(mergeDescendants = true) {
+            contentDescription = buildString {
+                append("本次动作 ${score.lastRepScore} 分，${score.lastGrade.label}")
+                append("，本次训练均分 ${score.averageScore} 分")
+            }
+        },
+        horizontalAlignment = Alignment.End,
+    ) {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                text = score.lastRepScore.toString(),
+                color = tint,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.headlineSmall.copy(
+                    // 等宽数字，得分变化时宽度不抖。
+                    fontFeatureSettings = "tnum",
+                ),
+            )
+            Text(
+                text = "分",
+                color = tint.copy(alpha = 0.85f),
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.padding(start = 2.dp, bottom = 2.dp),
+            )
+        }
+        Text(
+            text = "${score.lastGrade.label} · 均分 ${score.averageScore}",
+            color = Color.White.copy(alpha = 0.6f),
+            style = MaterialTheme.typography.labelMedium,
+        )
+    }
+}
+
+/** 评分等级对应的强调色；绿色与「动作到位」的反馈色保持一致。 */
+private fun ScoreGrade.tint(): Color = when (this) {
+    ScoreGrade.EXCELLENT -> Color(0xFF30D158)
+    ScoreGrade.GOOD -> Color(0xFF64D2FF)
+    ScoreGrade.FAIR -> Color(0xFFFF9F0A)
+    ScoreGrade.NEEDS_WORK -> Color(0xFFFF453A)
 }
 
 /**
