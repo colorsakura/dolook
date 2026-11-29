@@ -6,7 +6,10 @@ plugins {
 android {
     namespace = "com.example.dolook"
     compileSdk {
-        version = release(37)
+        // Compose 1.13 (BOM 2026.11.01) requires compiling against API 37.1+.
+        version = release(37) {
+            minorApiLevel = 2
+        }
     }
 
     defaultConfig {
@@ -22,7 +25,7 @@ android {
     buildTypes {
         release {
             optimization {
-                enable = false
+                enable = true
             }
         }
     }

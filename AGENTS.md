@@ -26,8 +26,8 @@
 
 ### 当前版本基线（`gradle/libs.versions.toml`）
 
-- Kotlin `2.4.20`
-- AGP `9.4.1`（内置 Kotlin 编译）
+- Kotlin `2.4.21`
+- AGP `9.5.3`（内置 Kotlin 编译）
 - Compose BOM `2026.09.00`
 - Compose Compiler 插件 `org.jetbrains.kotlin.plugin.compose`
 
